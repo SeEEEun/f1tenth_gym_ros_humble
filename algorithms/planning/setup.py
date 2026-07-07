@@ -40,6 +40,7 @@ setup(
     entry_points={
         'console_scripts': [
             'waypoint_planner_node = planning.waypoint_planner_node:main',
+            'gap_follow_node = planning.gap_follow_node:main',
         ],
     },
 )
