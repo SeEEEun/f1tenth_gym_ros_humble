@@ -25,7 +25,13 @@ class PurePursuitNode(Node):
         # Pure Pursuit params
         self.declare_parameter('wheelbase', 0.33)
         self.declare_parameter('lookahead_distance', 1.0)
+        self.declare_parameter('use_adaptive_lookahead', True)
+        self.declare_parameter('lookahead_speed_gain', 0.25)
+        self.declare_parameter('min_lookahead_distance', 0.8)
+        self.declare_parameter('max_lookahead_distance', 1.6)
         self.declare_parameter('max_steering_angle', 0.4189)  # about 24 deg
+        self.declare_parameter('nearest_search_window', 80)
+        self.declare_parameter('reacquire_distance', 2.0)
 
         # Speed params
         self.declare_parameter('target_speed', 1.0)
@@ -61,7 +67,19 @@ class PurePursuitNode(Node):
 
         self.wheelbase = float(self.get_parameter('wheelbase').value)
         self.lookahead_distance = float(self.get_parameter('lookahead_distance').value)
+        self.use_adaptive_lookahead = bool(
+            self.get_parameter('use_adaptive_lookahead').value)
+        self.lookahead_speed_gain = float(
+            self.get_parameter('lookahead_speed_gain').value)
+        self.min_lookahead_distance = float(
+            self.get_parameter('min_lookahead_distance').value)
+        self.max_lookahead_distance = float(
+            self.get_parameter('max_lookahead_distance').value)
         self.max_steering_angle = float(self.get_parameter('max_steering_angle').value)
+        self.nearest_search_window = int(
+            self.get_parameter('nearest_search_window').value)
+        self.reacquire_distance = float(
+            self.get_parameter('reacquire_distance').value)
 
         self.target_speed = float(self.get_parameter('target_speed').value)
         self.min_speed = float(self.get_parameter('min_speed').value)
@@ -84,6 +102,8 @@ class PurePursuitNode(Node):
 
         self.current_odom = None
         self.current_path = None
+        self.last_nearest_idx = None
+        self.last_path_len = 0
 
         self.integral_error = 0.0
         self.prev_error = 0.0
@@ -134,6 +154,9 @@ class PurePursuitNode(Node):
         self.get_logger().info(f'real_speed_topic : {self.real_speed_topic}')
         self.get_logger().info(f'real_servo_topic : {self.real_servo_topic}')
         self.get_logger().info(f'use_path_speed   : {self.use_path_speed}')
+        self.get_logger().info(
+            f'lookahead        : {self.lookahead_distance} m '
+            f'(adaptive={self.use_adaptive_lookahead})')
 
         if self.drive_mode not in ['sim', 'real']:
             raise RuntimeError("drive_mode must be 'sim' or 'real'")
@@ -143,6 +166,9 @@ class PurePursuitNode(Node):
 
     def path_callback(self, msg):
         self.current_path = msg
+        if len(msg.poses) != self.last_path_len:
+            self.last_nearest_idx = None
+            self.last_path_len = len(msg.poses)
 
     def quaternion_to_yaw(self, q):
         siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
@@ -152,27 +178,64 @@ class PurePursuitNode(Node):
     def clamp(self, value, min_value, max_value):
         return max(min_value, min(value, max_value))
 
+    def _effective_lookahead_distance(self):
+        if not self.use_adaptive_lookahead or self.current_odom is None:
+            return self.lookahead_distance
+
+        speed = abs(self.current_odom.twist.twist.linear.x)
+        lookahead = self.lookahead_distance + self.lookahead_speed_gain * speed
+        return self.clamp(
+            lookahead,
+            self.min_lookahead_distance,
+            self.max_lookahead_distance
+        )
+
+    def _find_nearest_index(self, poses, x, y):
+        n = len(poses)
+        if self.last_nearest_idx is None:
+            candidates = range(n)
+        else:
+            half = max(self.nearest_search_window // 2, 1)
+            center = self.last_nearest_idx
+            candidates = ((center + offset) % n
+                          for offset in range(-half, half + 1))
+
+        nearest_idx = 0
+        nearest_dist = float('inf')
+        for i in candidates:
+            pose_stamped = poses[i]
+            px = pose_stamped.pose.position.x
+            py = pose_stamped.pose.position.y
+            dist = math.hypot(px - x, py - y)
+            if dist < nearest_dist:
+                nearest_dist = dist
+                nearest_idx = i
+
+        if nearest_dist > self.reacquire_distance:
+            nearest_idx = 0
+            nearest_dist = float('inf')
+            for i, pose_stamped in enumerate(poses):
+                px = pose_stamped.pose.position.x
+                py = pose_stamped.pose.position.y
+                dist = math.hypot(px - x, py - y)
+                if dist < nearest_dist:
+                    nearest_dist = dist
+                    nearest_idx = i
+
+        self.last_nearest_idx = nearest_idx
+        return nearest_idx
+
     def find_lookahead_point(self, x, y, yaw):
         poses = self.current_path.poses
 
         if len(poses) == 0:
             return None
 
-        # nearest waypoint index
-        nearest_idx = 0
-        nearest_dist = float('inf')
-
-        for i, pose_stamped in enumerate(poses):
-            px = pose_stamped.pose.position.x
-            py = pose_stamped.pose.position.y
-            dist = math.hypot(px - x, py - y)
-
-            if dist < nearest_dist:
-                nearest_dist = dist
-                nearest_idx = i
-
-        # search forward from nearest point
+        nearest_idx = self._find_nearest_index(poses, x, y)
         n = len(poses)
+        lookahead_distance = self._effective_lookahead_distance()
+        best_forward = None
+        best_forward_error = float('inf')
 
         for offset in range(n):
             idx = (nearest_idx + offset) % n
@@ -190,10 +253,16 @@ class PurePursuitNode(Node):
 
             dist = math.hypot(dx, dy)
 
-            if x_car > 0.0 and dist >= self.lookahead_distance:
+            if x_car > 0.0:
+                err = abs(dist - lookahead_distance)
+                if err < best_forward_error:
+                    best_forward_error = err
+                    best_forward = (x_car, y_car, dist, pose_stamped.pose.position.z)
+
+            if x_car > 0.0 and dist >= lookahead_distance:
                 return x_car, y_car, dist, pose_stamped.pose.position.z
 
-        return None
+        return best_forward
 
     def compute_steering(self, x_car, y_car, lookahead_dist):
         if lookahead_dist < 1e-6:

@@ -16,6 +16,7 @@ def generate_launch_description():
 
     localization_mode = LaunchConfiguration('localization_mode')
     drive_mode = LaunchConfiguration('drive_mode')
+    map_yaml = LaunchConfiguration('map_yaml')
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -30,6 +31,11 @@ def generate_launch_description():
             'drive_mode',
             default_value='sim',
             description='sim | real'
+        ),
+        DeclareLaunchArgument(
+            'map_yaml',
+            default_value='/sim_ws/src/localization/maps/map.yaml',
+            description='Map YAML used by particle_filter and amcl'
         ),
 
         # ── 3D→2D: 실차 전용 (drive_mode:=real 시에만 기동) ──────────
@@ -64,7 +70,7 @@ def generate_launch_description():
             executable='map_server_node',
             name='map_server_node',
             output='screen',
-            parameters=[params_file],
+            parameters=[params_file, {'map_yaml': map_yaml}],
             condition=LaunchConfigurationEquals('localization_mode', 'particle_filter')
         ),
         Node(
@@ -116,7 +122,7 @@ def generate_launch_description():
             executable='map_server_node',
             name='map_server_node',
             output='screen',
-            parameters=[params_file],
+            parameters=[params_file, {'map_yaml': map_yaml}],
             condition=LaunchConfigurationEquals('localization_mode', 'amcl')
         ),
         Node(

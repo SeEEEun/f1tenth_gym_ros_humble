@@ -2,14 +2,12 @@ import csv
 import math
 import os
 
-import numpy as np
-from scipy import ndimage
-
-import rclpy
-from rclpy.node import Node
-
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from scipy import ndimage
 from std_srvs.srv import Trigger
 
 
@@ -17,7 +15,7 @@ from std_srvs.srv import Trigger
 # 추출 코어 (ROS 무관 — 단독 테스트 가능)
 # ────────────────────────────────────────────────────────────────────── #
 def load_occupancy(map_yaml_path):
-    """지도 yaml+이미지 → (free_mask[row,col], resolution, origin_xy, height)"""
+    """지도 yaml과 이미지를 로드한다."""
     import yaml
     from PIL import Image
 
@@ -53,6 +51,9 @@ def extract_centerline_pixels(free, seed_rc, ridge_eps_px=1.0,
     '섬까지 거리 == 나머지 벽까지 거리'인 등거리 능선을 중심선으로 취한다.
     트랙 밖 개활지는 등거리 조건을 만족하지 못해 자동 배제된다.
     """
+    rows, cols = free.shape
+    if not (0 <= seed_rc[0] < rows and 0 <= seed_rc[1] < cols):
+        raise ValueError('seed가 지도 범위 밖입니다')
     if not free[seed_rc]:
         raise ValueError('seed가 자유공간 위에 있지 않습니다')
 
@@ -86,6 +87,8 @@ def extract_centerline_pixels(free, seed_rc, ridge_eps_px=1.0,
         & (d_island <= max_dist)
 
     rows, cols = np.nonzero(ridge)
+    if len(rows) == 0:
+        raise ValueError('중심선 후보가 없습니다 — seed/threshold를 조정하세요')
     return np.stack([rows, cols], axis=1)
 
 
@@ -134,6 +137,46 @@ def resample(points_xy, spacing):
     x = np.interp(s_new, s, closed[:, 0])
     y = np.interp(s_new, s, closed[:, 1])
     return np.stack([x, y], axis=1)
+
+
+def compute_speed_profile(points_xy, min_speed=0.8, max_speed=1.4,
+                          curvature_gain=1.2, lookahead_points=6,
+                          smoothing_window=7):
+    """루프 waypoint 곡률을 보고 직선은 빠르게, 코너는 느리게 속도를 배정."""
+    n = len(points_xy)
+    if n == 0:
+        return np.array([])
+    if n < 3:
+        return np.full(n, max_speed)
+
+    k = max(int(lookahead_points), 1)
+    curvatures = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        a = points_xy[(i - k) % n]
+        b = points_xy[i]
+        c = points_xy[(i + k) % n]
+        ab = np.linalg.norm(b - a)
+        bc = np.linalg.norm(c - b)
+        ac = np.linalg.norm(c - a)
+        denom = ab * bc * ac
+        if denom <= 1e-9:
+            continue
+        cross = abs((b[0] - a[0]) * (c[1] - a[1])
+                    - (b[1] - a[1]) * (c[0] - a[0]))
+        curvatures[i] = 2.0 * cross / denom
+
+    speeds = max_speed / (1.0 + curvature_gain * curvatures)
+    speeds = np.clip(speeds, min_speed, max_speed)
+
+    win = max(int(smoothing_window), 1)
+    if win > 1 and n > 2:
+        pad = win // 2
+        extended = np.concatenate([speeds[-pad:], speeds, speeds[:pad]])
+        kernel = np.ones(win, dtype=np.float64) / win
+        speeds = np.convolve(extended, kernel, mode='valid')[:n]
+        speeds = np.clip(speeds, min_speed, max_speed)
+
+    return speeds
 
 
 def extract_centerline(map_yaml_path, seed_xy=(0.0, 0.0), spacing=0.25,
@@ -186,6 +229,12 @@ class CenterlineExtractorNode(Node):
         self.declare_parameter('frame_id', 'map')
         self.declare_parameter('waypoint_spacing', 0.25)
         self.declare_parameter('default_speed', 1.0)
+        self.declare_parameter('enable_speed_profile', True)
+        self.declare_parameter('min_speed', 0.8)
+        self.declare_parameter('max_speed', 1.4)
+        self.declare_parameter('curvature_speed_gain', 1.2)
+        self.declare_parameter('speed_lookahead_points', 6)
+        self.declare_parameter('speed_smoothing_window', 7)
         self.declare_parameter('seed_x', 0.0)   # 트랙 회랑 위의 한 점 (차량 스폰)
         self.declare_parameter('seed_y', 0.0)
         self.declare_parameter('seed_yaw', 0.0)  # 스폰 heading — 루프 진행 방향 결정
@@ -199,6 +248,16 @@ class CenterlineExtractorNode(Node):
         self.frame_id = self.get_parameter('frame_id').value
         self.spacing = float(self.get_parameter('waypoint_spacing').value)
         self.default_speed = float(self.get_parameter('default_speed').value)
+        self.enable_speed_profile = bool(
+            self.get_parameter('enable_speed_profile').value)
+        self.min_speed = float(self.get_parameter('min_speed').value)
+        self.max_speed = float(self.get_parameter('max_speed').value)
+        self.curvature_speed_gain = float(
+            self.get_parameter('curvature_speed_gain').value)
+        self.speed_lookahead_points = int(
+            self.get_parameter('speed_lookahead_points').value)
+        self.speed_smoothing_window = int(
+            self.get_parameter('speed_smoothing_window').value)
         self.seed = (float(self.get_parameter('seed_x').value),
                      float(self.get_parameter('seed_y').value))
         self.seed_yaw = float(self.get_parameter('seed_yaw').value)
@@ -216,6 +275,9 @@ class CenterlineExtractorNode(Node):
         self.get_logger().info(f'  output_csv       : {self.output_csv}')
         self.get_logger().info(f'  waypoint_spacing : {self.spacing} m')
         self.get_logger().info(f'  seed             : {self.seed}')
+        self.get_logger().info(
+            f'  speed_profile    : {self.enable_speed_profile} '
+            f'[{self.min_speed}, {self.max_speed}] m/s')
         self.get_logger().info(f'  auto_extract     : {auto}')
 
         if auto:
@@ -232,13 +294,26 @@ class CenterlineExtractorNode(Node):
         return len(wps)
 
     def _save_csv(self, wps):
+        if self.enable_speed_profile:
+            speeds = compute_speed_profile(
+                wps[:, :2],
+                self.min_speed,
+                self.max_speed,
+                self.curvature_speed_gain,
+                self.speed_lookahead_points,
+                self.speed_smoothing_window)
+        else:
+            speeds = np.full(len(wps), self.default_speed)
+
         os.makedirs(os.path.dirname(self.output_csv), exist_ok=True)
-        with open(self.output_csv, 'w', newline='') as f:
+        tmp_csv = f'{self.output_csv}.tmp'
+        with open(tmp_csv, 'w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['x', 'y', 'yaw', 'speed'])
-            for x, y, yaw in wps:
+            for (x, y, yaw), speed in zip(wps, speeds):
                 writer.writerow([round(x, 4), round(y, 4),
-                                 round(yaw, 6), self.default_speed])
+                                 round(yaw, 6), round(float(speed), 3)])
+        os.replace(tmp_csv, self.output_csv)
 
     def _publish_path(self):
         if self.waypoints is None:

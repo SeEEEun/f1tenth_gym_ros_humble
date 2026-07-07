@@ -1,11 +1,12 @@
 import csv
 import math
-
-import rclpy
-from rclpy.node import Node
+import os
 
 from geometry_msgs.msg import Point, PoseStamped
 from nav_msgs.msg import Path
+import rclpy
+from rclpy.node import Node
+from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 
 
@@ -18,17 +19,23 @@ class WaypointPlannerNode(Node):
         self.declare_parameter('marker_topic', '/planning/markers')
         self.declare_parameter('frame_id', 'map')
         self.declare_parameter('publish_rate', 2.0)
+        self.declare_parameter('auto_reload', True)
 
         self.waypoint_csv = self.get_parameter('waypoint_csv').value
         self.path_topic = self.get_parameter('path_topic').value
         self.marker_topic = self.get_parameter('marker_topic').value
         self.frame_id = self.get_parameter('frame_id').value
         self.publish_rate = float(self.get_parameter('publish_rate').value)
+        self.auto_reload = bool(self.get_parameter('auto_reload').value)
 
         self.path_pub = self.create_publisher(Path, self.path_topic, 10)
         self.marker_pub = self.create_publisher(MarkerArray, self.marker_topic, 10)
+        self.create_service(Trigger, '~/reload', self._srv_reload)
 
-        self.waypoints = self.load_waypoints(self.waypoint_csv)
+        self.last_mtime = self._get_mtime()
+        self.waypoints = []
+        self.waiting_for_waypoints = False
+        self._try_reload(initial=True)
 
         timer_period = 1.0 / max(self.publish_rate, 0.1)
         self.timer = self.create_timer(timer_period, self.publish)
@@ -38,6 +45,45 @@ class WaypointPlannerNode(Node):
         self.get_logger().info(f'path_topic   : {self.path_topic}')
         self.get_logger().info(f'marker_topic : {self.marker_topic}')
         self.get_logger().info(f'num waypoints: {len(self.waypoints)}')
+        self.get_logger().info(f'auto_reload  : {self.auto_reload}')
+
+    def _get_mtime(self):
+        try:
+            return os.path.getmtime(self.waypoint_csv)
+        except OSError:
+            return None
+
+    def _try_reload(self, initial=False):
+        try:
+            self._reload_waypoints()
+            self.waiting_for_waypoints = False
+            return True
+        except Exception as e:
+            level = self.get_logger().warning if initial else self.get_logger().debug
+            level(f'waiting for valid waypoint CSV: {e}')
+            self.waiting_for_waypoints = True
+            return False
+
+    def _reload_waypoints(self):
+        waypoints = self.load_waypoints(self.waypoint_csv)
+        self.waypoints = waypoints
+        self.last_mtime = self._get_mtime()
+        self.get_logger().info(
+            f'waypoint reload: {len(self.waypoints)} points from {self.waypoint_csv}')
+        return len(waypoints)
+
+    def _reload_if_changed(self):
+        mtime = self._get_mtime()
+        if mtime is None:
+            if not self.waiting_for_waypoints:
+                self.get_logger().warning(
+                    f'waypoint CSV not found, waiting: {self.waypoint_csv}')
+                self.waiting_for_waypoints = True
+            return
+        if mtime == self.last_mtime and self.waypoints:
+            return
+
+        self._try_reload(initial=False)
 
     def load_waypoints(self, csv_path):
         waypoints = []
@@ -122,7 +168,21 @@ class WaypointPlannerNode(Node):
         marker_array.markers.append(line)
         return marker_array
 
+    def _srv_reload(self, _, response):
+        try:
+            n = self._reload_waypoints()
+            response.success = True
+            response.message = f'reloaded {n} waypoints'
+        except Exception as e:
+            response.success = False
+            response.message = f'reload failed: {e}'
+        return response
+
     def publish(self):
+        if self.auto_reload:
+            self._reload_if_changed()
+        if len(self.waypoints) < 2:
+            return
         self.path_pub.publish(self.build_path_msg())
         self.marker_pub.publish(self.build_marker_msg())
 

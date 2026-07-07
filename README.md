@@ -80,20 +80,39 @@ ros2 run teleop_twist_keyboard teleop_twist_keyboard
 
 키 조작: i=전진, k=정지, u/o=전진+회전, m/.=후진+회전
 
-## SLAM으로 맵 저장
+## SLAM으로 맵 저장하고 waypoint 생성
 
-터미널 1 - 시뮬 실행 후, 터미널 2:
+터미널 1 - 시뮬/자율주행 스택을 SLAM 모드로 실행:
 ```bash
 docker exec -it $(docker ps -q) /bin/bash
 source /opt/ros/humble/setup.bash
-ros2 launch slam_toolbox online_async_launch.py
+source /sim_ws/install/local_setup.bash
+ros2 launch f1tenth_bringup autonomy.launch.py drive_mode:=sim localization_mode:=slam
 ```
 
-터미널 3 - 텔레옵으로 맵 그리기 후 저장:
+터미널 2 - 텔레옵으로 맵을 충분히 그린 뒤 저장:
 ```bash
 docker exec -it $(docker ps -q) /bin/bash
 source /opt/ros/humble/setup.bash
-ros2 run nav2_map_server map_saver_cli -f ~/maps/my_map
+source /sim_ws/install/local_setup.bash
+ros2 service call /slam_toolbox/save_map slam_toolbox/srv/SaveMap \
+  "{name: {data: '/sim_ws/src/localization/maps/levine_slam'}}"
+```
+
+저장된 맵으로 centerline waypoint를 만들고 같은 CSV를 자율주행에 사용:
+```bash
+ros2 launch f1tenth_bringup autonomy.launch.py drive_mode:=sim \
+  map_yaml:=/sim_ws/src/localization/maps/levine_slam.yaml \
+  centerline_auto_extract:=true
+```
+
+다른 맵에서는 `centerline_seed_x`, `centerline_seed_y`, `centerline_seed_yaw`,
+`centerline_ridge_eps_px`, `centerline_min_clearance_px`를 launch 인자로 조정한다.
+
+이미 실행 중인 상태에서 waypoint만 다시 뽑을 수도 있다:
+```bash
+ros2 service call /centerline_extractor_node/extract std_srvs/srv/Trigger {}
+ros2 service call /waypoint_planner_node/reload std_srvs/srv/Trigger {}
 ```
 
 ---
@@ -279,4 +298,3 @@ Reason:
 - Safety brake is essential for real-car testing.
 - It is useful for studying LaserScan and emergency stop logic.
 ~~~
-

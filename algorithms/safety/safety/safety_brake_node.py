@@ -100,6 +100,12 @@ class SafetyBrakeNode(Node):
             self.drive_pub.publish(self.current_drive)
 
     def _check_danger(self, min_range):
+        # 후진/정지 명령엔 전방 근접 정지를 적용하지 않음 — 방향과 무관하게 막으면
+        # emergency_recovery_node의 후진 탈출 시도까지 여기서 계속 차단돼 제자리에 영구 고착됨
+        requested_speed = self.current_drive.drive.speed if self.current_drive is not None else 0.0
+        if requested_speed <= 0.0:
+            return False, ''
+
         if min_range <= self.brake_distance:
             return True, f'근접 장애물: {min_range:.2f} m ≤ {self.brake_distance} m'
 

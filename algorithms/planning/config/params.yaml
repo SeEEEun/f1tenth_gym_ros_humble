@@ -5,6 +5,7 @@ waypoint_planner_node:
     marker_topic: "/planning/markers"
     frame_id: "map"
     publish_rate: 2.0
+    auto_reload: true
 
 lap_timer_node:
   ros__parameters:
@@ -158,6 +159,12 @@ centerline_extractor_node:
     frame_id: "map"
     waypoint_spacing: 0.25
     default_speed: 1.0
+    enable_speed_profile: true
+    min_speed: 0.8
+    max_speed: 1.4
+    curvature_speed_gain: 1.2
+    speed_lookahead_points: 6
+    speed_smoothing_window: 7
     seed_x: 0.0            # 트랙 회랑 위의 한 점 (차량 스폰 위치)
     seed_y: 0.0
     seed_yaw: 0.0          # 스폰 heading — 루프 진행 방향

@@ -44,6 +44,8 @@ class BehaviorSelectorNode(Node):
         self.declare_parameter('obstacle_range', 1.5)
         self.declare_parameter('obstacle_clear_range', 2.0)
         self.declare_parameter('scan_field_deg', 60.0)
+        self.declare_parameter('enable_gap_follow', True)
+        self.declare_parameter('enable_overtake', True)
 
         waypoint_topic = self.get_parameter('waypoint_drive_topic').value
         gap_topic = self.get_parameter('gap_drive_topic').value
@@ -56,6 +58,8 @@ class BehaviorSelectorNode(Node):
         self.obstacle_range = float(self.get_parameter('obstacle_range').value)
         self.clear_range = float(self.get_parameter('obstacle_clear_range').value)
         self.scan_field = float(self.get_parameter('scan_field_deg').value)
+        self.enable_gap_follow = bool(self.get_parameter('enable_gap_follow').value)
+        self.enable_overtake = bool(self.get_parameter('enable_overtake').value)
 
         self.mode = 'WAYPOINT'
         self.force_mode = None      # None = auto
@@ -83,6 +87,9 @@ class BehaviorSelectorNode(Node):
         self.get_logger().info(f'  OVERTAKE  ← {overtake_topic}')
         self.get_logger().info(f'  output    → {output_topic}')
         self.get_logger().info(f'  obstacle  : {self.obstacle_range}m | clear: {self.clear_range}m')
+        self.get_logger().info(
+            f'  enabled   : gap_follow={self.enable_gap_follow}, '
+            f'overtake={self.enable_overtake}')
 
     # ── Drive callbacks ──────────────────────────────────────────────
     def _cb_wp(self, msg):
@@ -109,11 +116,12 @@ class BehaviorSelectorNode(Node):
             new_mode = self.force_mode
         else:
             min_r = self._min_front(msg)
-            if self.overtake_active:
+            if self.enable_overtake and self.overtake_active:
                 new_mode = 'OVERTAKE'
-            elif min_r < self.obstacle_range:
+            elif self.enable_gap_follow and min_r < self.obstacle_range:
                 new_mode = 'GAP_FOLLOW'
-            elif self.mode == 'GAP_FOLLOW' and min_r < self.clear_range:
+            elif (self.enable_gap_follow and self.mode == 'GAP_FOLLOW' and
+                  min_r < self.clear_range):
                 new_mode = 'GAP_FOLLOW'  # 히스테리시스 유지
             else:
                 new_mode = 'WAYPOINT'

@@ -6,12 +6,30 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition, LaunchConfigurationEquals
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
     drive_mode = LaunchConfiguration('drive_mode')
     waypoint_csv = LaunchConfiguration('waypoint_csv')
     localization_mode = LaunchConfiguration('localization_mode')
+    map_yaml = LaunchConfiguration('map_yaml')
+    enable_centerline_extractor = LaunchConfiguration('enable_centerline_extractor')
+    centerline_auto_extract = LaunchConfiguration('centerline_auto_extract')
+    centerline_waypoint_spacing = LaunchConfiguration('centerline_waypoint_spacing')
+    centerline_seed_x = LaunchConfiguration('centerline_seed_x')
+    centerline_seed_y = LaunchConfiguration('centerline_seed_y')
+    centerline_seed_yaw = LaunchConfiguration('centerline_seed_yaw')
+    centerline_ridge_eps_px = LaunchConfiguration('centerline_ridge_eps_px')
+    centerline_min_clearance_px = LaunchConfiguration('centerline_min_clearance_px')
+    centerline_enable_speed_profile = LaunchConfiguration(
+        'centerline_enable_speed_profile')
+    centerline_min_speed = LaunchConfiguration('centerline_min_speed')
+    centerline_max_speed = LaunchConfiguration('centerline_max_speed')
+    centerline_curvature_speed_gain = LaunchConfiguration(
+        'centerline_curvature_speed_gain')
+    enable_gap_follow = LaunchConfiguration('enable_gap_follow')
+    enable_overtake = LaunchConfiguration('enable_overtake')
 
     loc_pkg = get_package_share_directory('localization')
     loc_params = os.path.join(loc_pkg, 'config', 'params.yaml')
@@ -32,12 +50,102 @@ def generate_launch_description():
         ),
 
         DeclareLaunchArgument(
+            'map_yaml',
+            default_value='/sim_ws/src/localization/maps/map.yaml',
+            description='Map YAML used by particle_filter/amcl and waypoint extraction'
+        ),
+
+        DeclareLaunchArgument(
             'localization_mode',
             default_value='passthrough',
             description=(
                 'Localization backend: '
                 'passthrough(sim) | particle_filter | slam | amcl(real)'
             )
+        ),
+
+        DeclareLaunchArgument(
+            'enable_centerline_extractor',
+            default_value='true',
+            description='Start map-to-waypoint centerline extractor service'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_auto_extract',
+            default_value='false',
+            description='Extract centerline waypoints at startup and overwrite waypoint_csv'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_waypoint_spacing',
+            default_value='0.25',
+            description='Spacing between generated centerline waypoints in meters'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_seed_x',
+            default_value='0.0',
+            description='Seed x on free track corridor for centerline extraction'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_seed_y',
+            default_value='0.0',
+            description='Seed y on free track corridor for centerline extraction'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_seed_yaw',
+            default_value='0.0',
+            description='Seed yaw used to choose waypoint direction'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_ridge_eps_px',
+            default_value='1.0',
+            description='Centerline ridge tolerance in map pixels'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_min_clearance_px',
+            default_value='2.0',
+            description='Minimum clearance from walls in map pixels'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_enable_speed_profile',
+            default_value='true',
+            description='Generate curvature-based speed profile in waypoint CSV'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_min_speed',
+            default_value='0.8',
+            description='Minimum generated waypoint speed in m/s'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_max_speed',
+            default_value='1.4',
+            description='Maximum generated waypoint speed in m/s'
+        ),
+
+        DeclareLaunchArgument(
+            'centerline_curvature_speed_gain',
+            default_value='1.2',
+            description='Higher values slow down more in curved sections'
+        ),
+
+        DeclareLaunchArgument(
+            'enable_gap_follow',
+            default_value='false',
+            description='Allow behavior_selector to switch from waypoint to gap_follow'
+        ),
+
+        DeclareLaunchArgument(
+            'enable_overtake',
+            default_value='false',
+            description='Allow behavior_selector to switch to overtake path'
         ),
 
         # ── 3D→2D: 실차 전용 ─────────────────────────────────────────
@@ -66,6 +174,10 @@ def generate_launch_description():
         ),
 
         # ── Localization: passthrough ─────────────────────────────────
+        # slam 모드(시뮬)에서도 같이 띄운다 — slam_toolbox는 매핑만 담당하고
+        # ground-truth odom을 그대로 /localization/odom으로 넘겨 pure_pursuit
+        # 등 컨트롤러가 주행할 수 있게 함 (안 그러면 /localization/odom을
+        # 아무도 발행하지 않아 컨트롤러 전체가 정지함)
         Node(
             package='localization',
             executable='localization_node',
@@ -76,7 +188,10 @@ def generate_launch_description():
                 'output_odom_topic': '/localization/odom',
                 'output_pose_topic': '/localization/pose',
             }],
-            condition=LaunchConfigurationEquals('localization_mode', 'passthrough')
+            condition=IfCondition(PythonExpression([
+                "'", localization_mode, "' == 'passthrough' or ",
+                "('", localization_mode, "' == 'slam' and '", drive_mode, "' == 'sim')"
+            ]))
         ),
 
         # ── Localization: particle_filter (커스텀 MCL) ────────────────
@@ -86,7 +201,7 @@ def generate_launch_description():
             name='map_server_node',
             output='screen',
             parameters=[{
-                'map_yaml': '/sim_ws/src/localization/maps/map.yaml',
+                'map_yaml': map_yaml,
                 'map_topic': '/map',
                 'frame_id': 'map',
             }],
@@ -162,7 +277,7 @@ def generate_launch_description():
             name='map_server_node',
             output='screen',
             parameters=[{
-                'map_yaml': '/sim_ws/src/localization/maps/map.yaml',
+                'map_yaml': map_yaml,
                 'map_topic': '/map',
                 'frame_id': 'map',
             }],
@@ -218,6 +333,43 @@ def generate_launch_description():
         ),
 
         # ── Planning ──────────────────────────────────────────────────
+        # 지도에서 centerline waypoint 생성:
+        #   ros2 service call /centerline_extractor_node/extract std_srvs/srv/Trigger {}
+        # CSV가 갱신되면 waypoint_planner_node가 파일 변경을 감지해 자동 reload한다.
+        Node(
+            package='planning',
+            executable='centerline_extractor_node',
+            name='centerline_extractor_node',
+            output='screen',
+            parameters=[{
+                'map_yaml': map_yaml,
+                'output_csv': waypoint_csv,
+                'path_topic': '/planning/centerline',
+                'frame_id': 'map',
+                'waypoint_spacing': ParameterValue(
+                    centerline_waypoint_spacing, value_type=float),
+                'default_speed': 1.0,
+                'seed_x': ParameterValue(centerline_seed_x, value_type=float),
+                'seed_y': ParameterValue(centerline_seed_y, value_type=float),
+                'seed_yaw': ParameterValue(centerline_seed_yaw, value_type=float),
+                'ridge_eps_px': ParameterValue(
+                    centerline_ridge_eps_px, value_type=float),
+                'min_clearance_px': ParameterValue(
+                    centerline_min_clearance_px, value_type=float),
+                'enable_speed_profile': ParameterValue(
+                    centerline_enable_speed_profile, value_type=bool),
+                'min_speed': ParameterValue(
+                    centerline_min_speed, value_type=float),
+                'max_speed': ParameterValue(
+                    centerline_max_speed, value_type=float),
+                'curvature_speed_gain': ParameterValue(
+                    centerline_curvature_speed_gain, value_type=float),
+                'auto_extract_on_start': ParameterValue(
+                    centerline_auto_extract, value_type=bool),
+            }],
+            condition=LaunchConfigurationEquals('enable_centerline_extractor', 'true')
+        ),
+
         Node(
             package='planning',
             executable='waypoint_planner_node',
@@ -229,6 +381,7 @@ def generate_launch_description():
                 'marker_topic': '/planning/markers',
                 'frame_id': 'map',
                 'publish_rate': 2.0,
+                'auto_reload': True,
             }]
         ),
 
@@ -286,7 +439,7 @@ def generate_launch_description():
                 'drive_mode': drive_mode,
 
                 'odom_topic': '/localization/odom',
-                'path_topic': '/planning/path',
+                'path_topic': '/planning/smooth_path',
 
                 'sim_drive_topic': '/pure_pursuit/drive',
 
@@ -294,13 +447,18 @@ def generate_launch_description():
                 'real_servo_topic': '/commands/servo/position',
 
                 'wheelbase': 0.33,
-                'lookahead_distance': 1.0,
+                'lookahead_distance': 0.9,
+                'use_adaptive_lookahead': True,
+                'lookahead_speed_gain': 0.25,
+                'min_lookahead_distance': 0.8,
+                'max_lookahead_distance': 1.6,
                 'max_steering_angle': 0.4189,
 
-                'target_speed': 1.0,
+                'target_speed': 1.2,
                 'min_speed': 0.4,
-                'max_speed': 2.0,
+                'max_speed': 1.6,
                 'corner_slowdown_gain': 0.5,
+                'use_path_speed': True,
 
                 'kp': 1.0,
                 'ki': 0.0,
@@ -337,7 +495,8 @@ def generate_launch_description():
                 'corner_slowdown_gain': 1.5,
                 'max_steering_angle': 0.4189,
                 'wheelbase': 0.33,
-            }]
+            }],
+            condition=IfCondition(enable_gap_follow)
         ),
 
         # behavior_selector: WAYPOINT / GAP_FOLLOW / OVERTAKE → /control/drive
@@ -357,6 +516,8 @@ def generate_launch_description():
                 'obstacle_range': 1.5,
                 'obstacle_clear_range': 2.0,
                 'scan_field_deg': 60.0,
+                'enable_gap_follow': ParameterValue(enable_gap_follow, value_type=bool),
+                'enable_overtake': ParameterValue(enable_overtake, value_type=bool),
             }]
         ),
 
@@ -490,7 +651,8 @@ def generate_launch_description():
                 'scan_topic': '/scan',
                 'max_range': 6.0,
                 'cluster_dist': 0.3,
-            }]
+            }],
+            condition=IfCondition(enable_overtake)
         ),
 
         # /control/drive → emergency_recovery (패스스루+복구 override) → /emergency/drive
@@ -528,7 +690,8 @@ def generate_launch_description():
                 'target_speed': 1.5,
                 'min_speed': 0.4,
                 'max_speed': 2.5,
-            }]
+            }],
+            condition=IfCondition(enable_overtake)
         ),
 
         # ── Corridor Follow (웨이포인트 없이 벽 중앙 추종) ────────────
@@ -594,7 +757,8 @@ def generate_launch_description():
                 'obstacles_dist_topic': '/obstacles/nearest_dist',
                 'overtake_trigger_dist': 2.5,
                 'lateral_offset': 0.6,
-            }]
+            }],
+            condition=IfCondition(enable_overtake)
         ),
 
         Node(
@@ -619,23 +783,6 @@ def generate_launch_description():
                 'output_csv': '/sim_ws/src/planning/waypoints/race_line.csv',
                 'half_track_width': 0.8,
                 'auto_optimize_on_start': False,
-            }]
-        ),
-
-        # ── Centerline Extractor (지도 → waypoint 자동 생성) ──────────
-        # 사용: ros2 service call /centerline_extractor_node/extract std_srvs/srv/Trigger
-        Node(
-            package='planning',
-            executable='centerline_extractor_node',
-            name='centerline_extractor_node',
-            output='screen',
-            parameters=[{
-                'map_yaml': '/sim_ws/src/localization/maps/map.yaml',
-                'output_csv': '/sim_ws/src/planning/waypoints/waypoints.csv',
-                'waypoint_spacing': 0.25,
-                'seed_x': 0.0,
-                'seed_y': 0.0,
-                'auto_extract_on_start': False,
             }]
         ),
     ])

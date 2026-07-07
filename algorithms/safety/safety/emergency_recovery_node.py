@@ -1,4 +1,5 @@
 import enum
+import math
 
 import rclpy
 from rclpy.node import Node
@@ -45,6 +46,7 @@ class EmergencyRecoveryNode(Node):
         self.declare_parameter('stuck_detect_time', 2.0)
         self.declare_parameter('stuck_speed_threshold', 0.05)
         self.declare_parameter('cmd_speed_threshold', 0.15)
+        self.declare_parameter('startup_grace_time', 8.0)
 
         self.declare_parameter('reverse_speed', -0.5)
         self.declare_parameter('reverse_time', 1.5)
@@ -63,6 +65,7 @@ class EmergencyRecoveryNode(Node):
         self.stuck_detect_time = float(self.get_parameter('stuck_detect_time').value)
         self.stuck_spd_thresh = float(self.get_parameter('stuck_speed_threshold').value)
         self.cmd_spd_thresh = float(self.get_parameter('cmd_speed_threshold').value)
+        self.startup_grace_time = float(self.get_parameter('startup_grace_time').value)
         self.rev_speed = float(self.get_parameter('reverse_speed').value)
         self.rev_time = float(self.get_parameter('reverse_time').value)
         self.turn_steer = float(self.get_parameter('turn_steer_angle').value)
@@ -78,6 +81,7 @@ class EmergencyRecoveryNode(Node):
         self.stuck_timer = 0.0
         self.phase_timer = 0.0
         self.passthrough_drive = None  # 마지막 /control/drive 메시지
+        self.start_time = self.get_clock().now()
 
         self.create_subscription(Odometry, odom_topic, self._cb_odom, 10)
         self.create_subscription(AckermannDriveStamped, drive_in, self._cb_drive, 10)
@@ -91,10 +95,13 @@ class EmergencyRecoveryNode(Node):
 
         self.get_logger().info('emergency_recovery_node started')
         self.get_logger().info(f'  stuck_detect_time : {self.stuck_detect_time}s')
+        self.get_logger().info(f'  startup_grace_time: {self.startup_grace_time}s')
         self.get_logger().info(f'  reverse_speed     : {self.rev_speed} m/s  for {self.rev_time}s')
 
     def _cb_odom(self, msg):
-        self.actual_speed = msg.twist.twist.linear.x
+        vx = msg.twist.twist.linear.x
+        vy = msg.twist.twist.linear.y
+        self.actual_speed = math.hypot(vx, vy)
 
     def _cb_drive(self, msg):
         self.cmd_speed = msg.drive.speed
@@ -103,6 +110,14 @@ class EmergencyRecoveryNode(Node):
 
     def _tick(self):
         if self.state == State.NORMAL:
+            elapsed = (self.get_clock().now() - self.start_time).nanoseconds * 1e-9
+            if elapsed < self.startup_grace_time:
+                self.stuck_timer = 0.0
+                if self.passthrough_drive is not None:
+                    self.drive_pub.publish(self.passthrough_drive)
+                self._publish_state()
+                return
+
             # 고착 감지
             if (abs(self.cmd_speed) > self.cmd_spd_thresh and
                     abs(self.actual_speed) < self.stuck_spd_thresh):
@@ -142,10 +157,14 @@ class EmergencyRecoveryNode(Node):
                 self.state = State.NORMAL
                 self.phase_timer = 0.0
 
-        # 상태 퍼블리시
-        s = String(); s.data = self.state.value
+        self._publish_state()
+
+    def _publish_state(self):
+        s = String()
+        s.data = self.state.value
         self.state_pub.publish(s)
-        b = Bool(); b.data = (self.state != State.NORMAL)
+        b = Bool()
+        b.data = (self.state != State.NORMAL)
         self.active_pub.publish(b)
 
     def _send_cmd(self, speed, steer):

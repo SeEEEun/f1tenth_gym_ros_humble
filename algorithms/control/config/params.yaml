@@ -3,7 +3,7 @@ pure_pursuit_node:
     drive_mode: "sim"
 
     odom_topic: "/localization/odom"
-    path_topic: "/planning/path"
+    path_topic: "/planning/smooth_path"
 
     sim_drive_topic: "/pure_pursuit/drive"
 
@@ -11,12 +11,18 @@ pure_pursuit_node:
     real_servo_topic: "/commands/servo/position"
 
     wheelbase: 0.33
-    lookahead_distance: 1.0
+    lookahead_distance: 0.9
+    use_adaptive_lookahead: true
+    lookahead_speed_gain: 0.25
+    min_lookahead_distance: 0.8
+    max_lookahead_distance: 1.6
     max_steering_angle: 0.4189
+    nearest_search_window: 80
+    reacquire_distance: 2.0
 
-    target_speed: 1.0
+    target_speed: 1.2
     min_speed: 0.4
-    max_speed: 2.0
+    max_speed: 1.6
     corner_slowdown_gain: 0.5
     use_path_speed: true       # Path z에 실린 웨이포인트 속도 사용 (z=0이면 폴백)
 
