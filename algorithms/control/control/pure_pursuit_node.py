@@ -5,7 +5,7 @@ from rclpy.node import Node
 
 from nav_msgs.msg import Odometry, Path
 from ackermann_msgs.msg import AckermannDriveStamped
-from std_msgs.msg import Float64
+from std_msgs.msg import Bool, Float64
 
 
 class PurePursuitNode(Node):
@@ -81,6 +81,7 @@ class PurePursuitNode(Node):
 
         self.current_odom = None
         self.current_path = None
+        self.stop_required = False
 
         self.integral_error = 0.0
         self.prev_error = 0.0
@@ -97,6 +98,13 @@ class PurePursuitNode(Node):
             Path,
             self.path_topic,
             self.path_callback,
+            10
+        )
+
+        self.stop_sub = self.create_subscription(
+            Bool,
+            '/safety/stop_required',
+            self.stop_required_callback,
             10
         )
 
@@ -139,6 +147,9 @@ class PurePursuitNode(Node):
 
     def path_callback(self, msg):
         self.current_path = msg
+
+    def stop_required_callback(self, msg):
+        self.stop_required = msg.data
 
     def quaternion_to_yaw(self, q):
         siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
@@ -297,6 +308,9 @@ class PurePursuitNode(Node):
 
         steering = self.compute_steering(x_car, y_car, lookahead_dist)
         speed = self.compute_pid_speed(steering)
+
+        if self.stop_required:
+            speed = 0.0
 
         self.publish_drive(speed, steering)
 
